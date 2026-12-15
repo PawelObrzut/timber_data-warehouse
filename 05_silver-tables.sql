@@ -5,14 +5,30 @@ USE WAREHOUSE WOODWORKS_WH;
 --- ===============
 --- Create Silver layer TABLES that assign appropriate data types like DATE, NUMBER, BOOLEAN or VARCHAR
 --- ===============
-
 CREATE OR REPLACE PROCEDURE WOODWORKS_DB.SILVER.SP_REFRESH_SILVER()
     RETURNS VARCHAR
     LANGUAGE SQL
     EXECUTE AS OWNER
     AS
     $$
+    DECLARE
+        V_RUN_ID VARCHAR(36) DEFAULT UUID_STRING();
+        V_STARTED_AT TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP();
+        V_ROWS_PROCESSED NUMBER(18,0) DEFAULT 0;
+        V_ERROR_MESSAGE VARCHAR(4000);
+
     BEGIN
+
+        INSERT INTO WOODWORKS_DB.CONTROL.PIPELINE_RUN_LOG (
+            RUN_ID,
+            PIPELINE_NAME,
+            PROCEDURE_NAME,
+            STARTED_AT,
+            STATUS
+        ) VALUES (
+            :V_RUN_ID, 'SILVER_REFRESH', 'SP_REFRESH_SILVER', : V_STARTED_AT, 'RUNNING'
+        );
+
         CREATE OR REPLACE TABLE WOODWORKS_DB.SILVER.ANAPLAN_RMCPNL AS
         SELECT
             TRIM(PROFIT_CTR) AS PROFIT_CTR,
@@ -167,10 +183,61 @@ CREATE OR REPLACE PROCEDURE WOODWORKS_DB.SILVER.SP_REFRESH_SILVER()
             TRIM(CONTRACT_NAME__C) AS CONTRACT_NAME__C
         FROM WOODWORKS_DB.BRONZE.SF_SUBSCRIPTION;
         
-        RETURN 'Silver layer refreshed successfully.'; 
+        SELECT COALESCE(SUM(ROW_COUNT), 0)
+            INTO :V_ROWS_PROCESSED
+            FROM (
+                SELECT COUNT(*) AS ROW_COUNT FROM WOODWORKS_DB.SILVER.ANAPLAN_RMCPNL
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.DELIVERY_NOTES
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.MIXDESIGN_COST_DAILY
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.SAP_CASH_CONTRACT
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.SAP_INV_COST
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.SAP_INV_REV
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.SF_ACCOUNT
+                UNION ALL
+                SELECT COUNT(*) FROM WOODWORKS_DB.SILVER.SF_SUBSCRIPTION
+            );
+
+        UPDATE WOODWORKS_DB.CONTROL.PIPELINE_RUN_LOG
+            SET
+                COMPLETED_AT = CURRENT_TIMESTAMP(),
+                STATUS = 'SUCCESS',
+                ROWS_PROCESSED = :V_ROWS_PROCESSED
+            WHERE RUN_ID = :V_RUN_ID;
+
+
+        RETURN 'Silver refresh successful. RUN_ID: ' 
+            || V_RUN_ID
+            || '. Rows processed: ' 
+            || V_ROWS_PROCESSED;
+        
+
+        EXCEPTION
+            WHEN OTHER THEN
+
+            V_ERROR_MESSAGE := SQLERRM;
+
+            UPDATE WOODWORKS_DB.CONTROL.PIPELINE_RUN_LOG SET
+                COMPLETED_AT = CURRENT_TIMESTAMP(),
+                STATUS = 'FAILED',
+                ERROR_MESSAGE = LEFT(:V_ERROR_MESSAGE, 4000)
+            WHERE RUN_ID = :V_RUN_ID;
+
+        RETURN 'Silver refresh failed. RUN_ID: ' || V_RUN_ID
+            || '. Error: ' || V_ERROR_MESSAGE;
+
+
     END;
     $$;
 
+-- ======
+-- Before executing procedure a PIPELINE_RUN_LOG has to be in place: see 07_pipeline_run_log
+-- ======
 CALL WOODWORKS_DB.SILVER.SP_REFRESH_SILVER();
 
 SHOW TABLES;
