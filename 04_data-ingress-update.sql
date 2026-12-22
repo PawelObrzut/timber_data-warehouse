@@ -1,3 +1,7 @@
+-- EXECUTION ORDER: 04, after 03_pipeline_run_log.sql and before automated feeds.
+-- Requires the notification integration from 01 and Bronze tables from 02.
+-- For an alternative manual COPY route, see manual_initial_load.sql.
+
 USE ROLE SYSADMIN;
 USE DATABASE WOODWORKS_DB;
 USE SCHEMA BRONZE;
