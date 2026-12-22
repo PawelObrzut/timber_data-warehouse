@@ -51,7 +51,9 @@ landing/
 
 Upload the original CSV files to the `source` container.
 
-The `source` container should retain the original files. The pipeline reads from this container and generates prepared files in `landing`.
+The `source` container retains the original files. The Python generator reads from
+this container and uploads prepared files to `landing`. After Snowpipe confirms a
+successful load, the generator moves that blob to `archive`.
 
 ---
 
@@ -139,7 +141,7 @@ Snowflake needs permission to access the Azure Storage Account.
 
 The storage integration establishes the connection and provides the Azure consent information required to authorize Snowflake.
 
-See: `azure-storage-integration.sql`
+See: [01_azure-storage-integration.sql](../01_azure-storage-integration.sql)
 
 Create the storage integration in Snowflake, specifying:
 
@@ -183,7 +185,7 @@ Snowflake will also provide an Azure application identity. Grant this identity t
 
 The notification integration allows Snowflake to consume Azure Storage Queue notifications.
 
-See: `azure-storage-integration.sql`
+See: [01_azure-storage-integration.sql](../01_azure-storage-integration.sql)
 
 Create the integration using the Storage Queue URL:
 
@@ -217,8 +219,8 @@ The project uses:
 
 See:
 
-- `azure-storage-integration.sql`
-- `04_data-ingress-update.sql`
+- [01_azure-storage-integration.sql](../01_azure-storage-integration.sql)
+- [04_data-ingress-update.sql](../04_data-ingress-update.sql)
 
 Each Snowpipe listens for new files in its corresponding virtual directory.
 
@@ -278,5 +280,5 @@ FROM TABLE(
 - Snowpipe automatically processes files when it receives the relevant notifications.
 - The Azure blob path must match the path configured in the corresponding Snowpipe.
 - Keep the original files in `source`.
-- Successfully processed files will eventually be moved to `archive` by the Python pipeline.
+- The Python pipeline moves files to `archive` only after Snowpipe reports a successful load.
 - Do not delete or recreate integrations and queues during a routine data reset. They are infrastructure components and should remain configured.

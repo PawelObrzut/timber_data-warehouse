@@ -28,19 +28,141 @@ Azure Storage (source)
        Snowpipe
           |
           v
-    Snowflake Bronze
+  Confirm Snowpipe load
+          |
+          v
+  Archive loaded files
+          |
+          v
+  Snowflake Silver/Gold refresh
 ```
 
 The main script is:
 
 `source-to-landing-generator.py`
 
+It shares Snowflake/Azure connectors, configuration loading, source download,
+and file validation with `bootstrap-bronze-schema.py` through the
+`timber_pipeline/` package.
+
 It supports two execution modes:
 
 - **INITIAL:** Processes the complete historical source data.
-- **DAILY:** Processes only a configurable number of recent days.
+- **DAILY:** Uses each active source's `LOAD_TYPE`; `INCREMENTAL` and
+  `APPEND` process the configured rolling window, while `FULL` processes the
+  complete source file.
+
+### Per-source controls
+
+`WOODWORKS_DB.CONTROL.PIPELINE_CONFIG` controls which files are prepared and
+how their date window is chosen:
+
+| Setting | Behavior |
+|---|---|
+| `IS_ACTIVE` | `FALSE` excludes the source from Python download, validation, preparation, and upload, and skips its Silver merge. Files already in `landing` can still be consumed by Snowpipe and appended to Bronze; suspend that source's pipe separately if queued-file ingestion must stop too. |
+| `LOAD_TYPE = 'INCREMENTAL'` | Filters using `INCREMENTAL_COLUMN` and the configured rolling window. `INCREMENTAL_FORMAT` parses that change column; `DATE_COLUMN` still determines the daily file partition. |
+| `LOAD_TYPE = 'APPEND'` | Preserves the existing rolling-window behavior using `DATE_COLUMN`; Snowpipe appends the resulting files to Bronze. |
+| `LOAD_TYPE = 'FULL'` | In a `DAILY` run, exports all rows in that source file. In `INITIAL`, all sources are full regardless of setting. |
+| `FULL_LOAD_MAX_DROP_PERCENT` | Maximum allowed row-count decrease from the last successful full load. Empty full loads and larger decreases fail before upload. |
+| `PRIMARY_KEY_COLUMNS` | Business-key metadata used by the Silver merge. Confirm the key against the source grain by running `validation/source-grain-evaluation.sql` before the first Silver refresh. |
+
+Bronze remains append-only: selecting `FULL` replays the complete source into
+Bronze and does not truncate it. Silver resolves repeated versions by business
+key, preferring the latest source modification/ETL timestamp and then the
+pipeline extraction timestamp. Full-load row-count baselines are updated only
+after all uploaded files are confirmed loaded by Snowpipe. Re-running
+`00_setup.sql` preserves operator changes to `IS_ACTIVE`, `LOAD_TYPE`, keys,
+and incremental columns.
+
+The loader adds `PIPELINE_EXTRACTED_AT` and `PIPELINE_RUN_ID` to prepared CSVs
+for lineage and deterministic ordering of repeated extracts; both use UTC.
+`02_bronze-tables.sql` adds the corresponding Bronze columns; run it before
+loading prepared files. On existing Bronze tables, it adds the columns if
+they are missing.
+
+For an existing deployment, `00_setup.sql` fills missing key/incremental
+metadata but intentionally preserves current `LOAD_TYPE` and `IS_ACTIVE`
+values. Set the desired mode explicitly, for example:
+
+```sql
+UPDATE WOODWORKS_DB.CONTROL.PIPELINE_CONFIG
+SET IS_ACTIVE = FALSE
+WHERE SOURCE_TABLE = 'SAP_INV_REV';
+
+UPDATE WOODWORKS_DB.CONTROL.PIPELINE_CONFIG
+SET LOAD_TYPE = 'FULL'
+WHERE SOURCE_TABLE IN ('DELIVERY_NOTES', 'MIXDESIGN_COST_DAILY');
+```
+
+Re-enable a source by setting `IS_ACTIVE = TRUE`. `00_setup.sql` will not
+silently reset these choices on a later setup run.
+
+An incremental window cannot detect a correction whose configured incremental
+date is outside that window. Use a full load for a source without a reliable
+source-modified timestamp (or to recover old corrections). The pipeline does
+not infer source deletions from records missing in a partial extract; deletion
+handling requires an explicit source tombstone or a validated complete
+snapshot.
+
+The seeded delivery-notes and daily production-cost sources use `FULL` because
+they have no configured source-modified timestamp; the other seeded feeds use
+their date or source-modified column for the rolling incremental window.
+Reconcile this choice and the configured key candidates with current source
+data before resuming the Snowflake refresh task.
 
 ---
+
+### Fresh Warehouse Bootstrap
+
+Execute the numbered setup SQL files in ascending order. Each script states
+its prerequisite at the top:
+
+1. `00_setup.sql` creates the database, schemas, warehouse, configuration, and
+   core `PIPELINE_RUN_LOG`.
+2. `01_azure-storage-integration.sql` creates the external stage and
+   integrations. Confirm it can read the Azure `landing` container.
+3. Before `02_bronze-tables.sql`, configure Python dependencies and credentials
+   and run:
+
+   ```bash
+   python bootstrap-bronze-schema.py prepare
+   ```
+
+   This downloads each configured source CSV and stages a header-only sample
+   under `landing/__schema_bootstrap__/<TARGET_TABLE>/schema.csv`. It includes
+   inactive sources and does not put source records in Snowpipe folders.
+4. `02_bronze-tables.sql` infers the Bronze schemas from those samples.
+   Optionally remove the samples with
+   `python bootstrap-bronze-schema.py cleanup`; rerun `prepare` before
+   re-executing 02 if you removed them.
+5. `03_pipeline_run_log.sql` creates `PIPELINE_FILE_AUDIT` and
+   `SP_SYNC_SNOWPIPE_FILE_AUDIT()` and upgrades legacy run-log columns.
+6. `04_data-ingress-update.sql` creates the Snowpipes.
+7. `05_silver-tables.sql` creates the Silver refresh procedures.
+8. `06_gold-layer.sql` creates Gold objects and the warehouse refresh
+   procedure/task.
+9. After all numbered setup SQL files have run, start the initial feed:
+
+   ```bash
+   TIMBER_RUN_MODE=INITIAL python source-to-landing-generator.py
+   ```
+
+   The loader preflights its run-log, audit-procedure, and active-source pipe
+   prerequisites before it downloads or uploads files. Its Snowflake role must
+   be able to view/monitor the active pipes.
+10. Run `validation/source-grain-evaluation.sql` and confirm the source keys
+    before the first warehouse refresh. Then run
+    `CALL WOODWORKS_DB.CONTROL.SP_REFRESH_WAREHOUSE();`.
+11. Review `validation/silver-validation.sql` and
+    `validation/gold-validation.sql` before resuming the scheduled task.
+
+`manual_initial_load.sql` is an optional alternative to Snowpipe. It requires
+transformed CSVs already uploaded to the standard landing folders. Do not run
+it for files that the Python feed/Snowpipe path will ingest.
+
+`05_silver-tables.sql` only creates procedures; it does not refresh Silver
+while the setup scripts are being installed. The warehouse refresh runs only
+after the feed and source-grain check.
 
 ## 2. Python Environment Setup
 
@@ -94,11 +216,13 @@ The pipeline requires the following libraries:
 | `pandas` | Reading, validating, filtering and splitting CSV files |
 | `azure-identity` | Authentication with Microsoft Azure |
 | `azure-storage-blob` | Downloading and uploading files in Azure Blob Storage |
+| `snowflake-connector-python` | Reading pipeline configuration and recording/checking runs |
+| `python-dotenv` | Loading local Snowflake connection settings from `.env` |
 
-Install the dependencies:
+Install the pinned project dependencies:
 
 ```bash
-python -m pip install pandas azure-identity azure-storage-blob
+python -m pip install -r requirements.txt
 ```
 
 Verify installed packages:
@@ -176,7 +300,7 @@ This role provides the necessary Blob Storage data permissions for the project:
 
 - Read source files.
 - Upload prepared files to `landing`.
-- Delete or move blobs when archive functionality is implemented.
+- Move blobs to `archive` only after a successful Snowpipe load.
 
 Note that listing containers and reading blobs are different permissions. Successful `az storage container list` does not necessarily mean that blob access is configured.
 
@@ -219,11 +343,31 @@ The script uses local directories to organize downloaded source files and genera
 TIMBER/
 │
 ├── .venv/
+├── bootstrap-bronze-schema.py
+├── 00_setup.sql
+├── 01_azure-storage-integration.sql
+├── 02_bronze-tables.sql
+├── 03_pipeline_run_log.sql
+├── 04_data-ingress-update.sql
+├── 05_silver-tables.sql
+├── 06_gold-layer.sql
+├── manual_initial_load.sql
+├── validation/
+│   ├── source-grain-evaluation.sql
+│   ├── silver-validation.sql
+│   └── gold-validation.sql
+├── timber_pipeline/
+│   ├── connectors.py
+│   ├── configuration.py
+│   ├── source_files.py
+│   ├── validators.py
+│   ├── preflight.py
+│   └── schema_bootstrap.py
 ├── data/
 │   ├── source/
 │   │   └── Original downloaded CSV files
 │   │
-│   ├── prepared/
+│   ├── landing/
 │   │   └── INITIAL_<run_id>/
 │   │       ├── ANAPLAN_RMCPNL/
 │   │       ├── DELIVERY_NOTES/
@@ -235,33 +379,31 @@ TIMBER/
 │   │       └── SF_SUBSCRIPTION/
 │   │
 │   └── archive/
+│       └── INITIAL_<run_id>/
 │
 ├── source-to-landing-generator.py
 ├── requirements.txt
 └── ...
 ```
 
-Each execution creates a separate output directory identified by its mode and run ID.
+Each execution creates a separate local landing directory identified by its mode and
+microsecond-resolution run ID. After Snowpipe confirms a file was loaded, the script
+copies it to local `data/archive/` and the Azure `archive` container, then removes that
+specific blob from Azure `landing`.
 
 This prevents generated files from different executions from being mixed together.
 
-The `data/source/` and `data/prepared/` directories contain working data and should generally be excluded from Git.
+The `data/source/`, `data/landing/`, and `data/archive/` directories contain working
+data and are excluded from Git.
 
 ---
 
 ## 6. Configure the Generator
 
-Open:
-
-`source-to-landing-generator.py`
-
-The script contains configuration parameters controlling how the pipeline operates.
-
 ### Execution Mode
 
-```python
-MODE = "INITIAL"
-```
+Set `TIMBER_RUN_MODE` for the process. It defaults to `DAILY`, so the active
+per-source `LOAD_TYPE` controls each source without editing the script.
 
 Available values:
 
@@ -287,6 +429,7 @@ STORAGE_ACCOUNT = "sttimber001"
 
 SOURCE_CONTAINER = "source"
 LANDING_CONTAINER = "landing"
+ARCHIVE_CONTAINER = "archive"
 
 DOWNLOAD_FROM_AZURE = True
 UPLOAD_TO_AZURE = True
@@ -309,6 +452,8 @@ For example:
 ```
 
 The configuration must match the actual CSV column names and date formats.
+The generator reads CSV columns as text and converts only the configured date column,
+so identifiers with leading zeroes remain unchanged.
 
 ---
 
@@ -338,6 +483,7 @@ The script:
 4. Splits each source file into separate daily CSV files.
 5. Saves the generated files locally.
 6. Uploads the generated files to Azure `landing`.
+7. Waits for Snowpipe load results and archives only successfully loaded files.
 
 The generated filenames contain the processing run ID to distinguish separate executions.
 
@@ -345,22 +491,29 @@ Example:
 
 ```text
 SAP_INV_REV/
-├── SAP_INV_REV_2026-11-01_i20261123_153000.csv
-├── SAP_INV_REV_2026-11-02_i20261123_153000.csv
-└── SAP_INV_REV_2026-11-03_i20261123_153000.csv
+├── SAP_INV_REV_2026-11-01_i20261123_153000_123456.csv
+├── SAP_INV_REV_2026-11-02_i20261123_153000_123456.csv
+└── SAP_INV_REV_2026-11-03_i20261123_153000_123456.csv
 ```
 
 ### DAILY Mode
 
 Use DAILY for subsequent processing runs.
 
-Change the configuration:
+For the first historical run, use:
 
-```python
-MODE = "DAILY"
+```bash
+TIMBER_RUN_MODE=INITIAL python source-to-landing-generator.py
 ```
 
-The script processes only the most recent `REPROCESS_DAYS` calendar days.
+For routine runs, use the default or specify:
+
+```bash
+TIMBER_RUN_MODE=DAILY python source-to-landing-generator.py
+```
+
+In `DAILY` mode, `REPROCESS_DAYS` controls the rolling window for sources
+configured as `INCREMENTAL` or `APPEND`.
 
 For example:
 
@@ -371,12 +524,15 @@ REPROCESS_DAYS = 7
 The generated files receive a run-specific revision suffix:
 
 ```text
-SAP_INV_REV_2026-11-23_r20261123_153000.csv
+SAP_INV_REV_2026-11-23_r20261123_153000_123456.csv
 ```
 
-This allows the same business date to be processed again without reusing the previous filename.
+This allows the same business date to be processed again with a distinct filename.
 
-**Important:** DAILY mode reprocesses a rolling date window. It is not an incremental change-data-capture mechanism. The destination tables and loading strategy must account for repeated dates to prevent duplicate records.
+**Important:** DAILY mode reprocesses a rolling date window. It is not an incremental
+change-data-capture mechanism. Bronze intentionally retains loaded history; Silver
+removes exact repeats and applies business-key rules where a reliable update timestamp
+exists.
 
 ---
 
@@ -400,12 +556,17 @@ The local run directory is not included in the Azure blob path.
 
 This is important because Snowpipe listens for files in specific directories configured in Snowflake.
 
+After uploading, the script polls the Snowflake file-load audit synchronized from
+`COPY_HISTORY`. A file is moved to `archive` only after Snowpipe reports success.
+Failed or timed-out files remain in `landing` for investigation and retry.
+
 Once a file is uploaded:
 
 1. Azure Blob Storage generates a `Blob Created` event.
 2. Event Grid sends the event to the configured Storage Queue.
 3. Snowflake receives the notification.
 4. The appropriate Snowpipe loads the file into its Bronze table.
+5. The Python script records the run outcome and archives successful files.
 
 No manual `COPY INTO` command is required for normal automatic ingestion.
 
@@ -413,7 +574,19 @@ No manual `COPY INTO` command is required for normal automatic ingestion.
 
 ## 9. Verify the Ingestion
 
-After the script finishes, verify that files were uploaded:
+After the script finishes, inspect the run and file audit tables:
+
+```sql
+SELECT *
+FROM WOODWORKS_DB.CONTROL.V_PIPELINE_RUN_AUDIT
+ORDER BY START_TIME DESC;
+
+SELECT *
+FROM WOODWORKS_DB.CONTROL.PIPELINE_FILE_AUDIT
+ORDER BY END_TIME DESC;
+```
+
+Verify that files were uploaded:
 
 ```bash
 az storage blob list \
@@ -456,34 +629,31 @@ Repeat for the other source tables.
 
 ---
 
-## 10. Future Pipeline Improvements
+## 10. Snowflake Silver and Gold Orchestration
 
-The current generator handles source downloading, validation, daily file generation and Azure upload.
+The Snowflake SQL project includes a warehouse refresh procedure that synchronizes
+Snowpipe file history, refreshes Silver, and builds Gold. Its task is created suspended
+so it cannot start an unattended schedule before you review the account and compute
+costs.
 
-The following capabilities are planned for subsequent development:
+After running the SQL setup and validating a manual refresh:
 
-### Archive Process
+```sql
+CALL WOODWORKS_DB.CONTROL.SP_REFRESH_WAREHOUSE();
+ALTER TASK WOODWORKS_DB.CONTROL.TASK_REFRESH_WAREHOUSE RESUME;
+```
 
-Successfully processed files will be moved from `landing` to `archive`.
+The task checks every 15 minutes. Suspend it when it is not needed:
 
-Files should only be archived after successful Snowflake ingestion and the required downstream processing.
+```sql
+ALTER TASK WOODWORKS_DB.CONTROL.TASK_REFRESH_WAREHOUSE SUSPEND;
+```
 
-### Audit Tables
+`SP_SYNC_SNOWPIPE_FILE_AUDIT` can only read load-history details available from
+Snowflake's `COPY_HISTORY` window when it is called. The audit table preserves
+success/failure rows after synchronization. Snowflake exposes load completion time,
+not the exact start time, so `START_TIME` is null for Snowpipe file rows.
 
-The pipeline will record execution details in Snowflake audit tables, including:
-
-- Pipeline run ID.
-- Source file name.
-- Processing start and completion timestamps.
-- Processing mode (`INITIAL` or `DAILY`).
-- Number of input and output rows.
-- Upload and ingestion status.
-- Error details, if applicable.
-
-### Error Handling
-
-Failed operations should be recorded and made available for investigation and retry.
-
-The pipeline should not silently skip files or treat unsuccessful uploads as completed operations.
-
-The long-term objective is to execute the complete process through a single command, with automated processing, monitoring, error handling and audit logging.
+The repository does not include Azure Data Factory or a Power BI report. The chosen
+scope uses Snowflake as orchestrator and provides Gold tables/views for a later
+reporting tool.
