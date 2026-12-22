@@ -1,8 +1,12 @@
+-- EXECUTION ORDER: 00, first.
+-- Creates the database, schemas, warehouse, control tables, and seed config.
+-- Also creates the core run log; execute 03 before ingestion to add the
+-- Snowpipe file-audit objects used by the Python loader.
+-- Review account-specific settings before running in a new Snowflake account.
 
 -- =============
 -- INITIAL SETUP
 -- ENVIRONMENT: DEV
--- PROJECT: WOODWORKS DATA WAREHOUSE
 -- =============
 
 CREATE DATABASE IF NOT EXISTS WOODWORKS_DB;
@@ -43,7 +47,10 @@ CREATE TABLE IF NOT EXISTS WOODWORKS_DB.CONTROL.PIPELINE_CONFIG (
     LOAD_TYPE           VARCHAR(20) DEFAULT 'FULL' NOT NULL,
 
     INCREMENTAL_COLUMN  VARCHAR(255),
+    INCREMENTAL_FORMAT  VARCHAR(100),
     PRIMARY_KEY_COLUMNS ARRAY,
+    LAST_FULL_LOAD_ROW_COUNT NUMBER(18, 0),
+    FULL_LOAD_MAX_DROP_PERCENT NUMBER(5, 2) DEFAULT 50 NOT NULL,
 
     DATE_COLUMN         VARCHAR(255),
     DATE_FORMAT         VARCHAR(100),
@@ -60,6 +67,26 @@ CREATE TABLE IF NOT EXISTS WOODWORKS_DB.CONTROL.PIPELINE_CONFIG (
         CHECK (LOAD_TYPE IN ('FULL', 'INCREMENTAL', 'APPEND'))
 );
 
+CREATE TABLE IF NOT EXISTS WOODWORKS_DB.CONTROL.PIPELINE_RUN_LOG (
+    RUN_ID          VARCHAR(36) NOT NULL,
+    PIPELINE_NAME   VARCHAR(100) NOT NULL,
+    PROCEDURE_NAME  VARCHAR(255),
+    SOURCE_NAME     VARCHAR(255),
+    FILE_NAME       VARCHAR(1000),
+    STARTED_AT      TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+    COMPLETED_AT    TIMESTAMP_NTZ,
+    STATUS          VARCHAR(20) NOT NULL,
+    ROWS_READ       NUMBER(18, 0) DEFAULT 0,
+    ROWS_INSERTED   NUMBER(18, 0) DEFAULT 0,
+    ROWS_UPDATED    NUMBER(18, 0) DEFAULT 0,
+    ROWS_REJECTED   NUMBER(18, 0) DEFAULT 0,
+    ROWS_PROCESSED  NUMBER(18, 0) DEFAULT 0,
+    ERROR_MESSAGE   VARCHAR(4000),
+
+    CONSTRAINT PK_PIPELINE_RUN_LOG PRIMARY KEY (RUN_ID),
+    CONSTRAINT CHK_PIPELINE_RUN_STATUS
+        CHECK (STATUS IN ('RUNNING', 'SUCCESS', 'FAILED'))
+);
 
 -- =============
 -- COMPUTE WAREHOUSE
@@ -83,7 +110,11 @@ USING (
         COLUMN4 AS LANDING_PATH,
         COLUMN5 AS TARGET_TABLE,
         COLUMN6 AS DATE_COLUMN,
-        COLUMN7 AS DATE_FORMAT
+        COLUMN7 AS DATE_FORMAT,
+        COLUMN8 AS INCREMENTAL_COLUMN,
+        COLUMN9 AS INCREMENTAL_FORMAT,
+        COLUMN10 AS LOAD_TYPE,
+        PARSE_JSON(COLUMN11)::ARRAY AS PRIMARY_KEY_COLUMNS
     FROM VALUES
         (
             'ANAPLAN',
@@ -92,7 +123,11 @@ USING (
             'ANAPLAN_RMCPNL/',
             'ANAPLAN_RMCPNL',
             'ETL_TIMESTAMP',
-            'YYYY-MM-DD HH24:MI:SS'
+            'YYYY-MM-DD HH24:MI:SS',
+            'ETL_TIMESTAMP',
+            'YYYY-MM-DD HH24:MI:SS',
+            'INCREMENTAL',
+            '["PROFIT_CTR", "PERIOD", "FUNC_AREA", "COST_CATEGORY", "CURRENCY", "VERSION"]'
         ),
         (
             'UNKNOWN',
@@ -101,7 +136,11 @@ USING (
             'DELIVERY_NOTES/',
             'DELIVERY_NOTES',
             'DELIVERY_DATE',
-            'YYYY-MM-DD'
+            'YYYY-MM-DD',
+            'DELIVERY_DATE',
+            'YYYY-MM-DD',
+            'FULL',
+            '["DELIVERY_NOTE_NO"]'
         ),
         (
             'UNKNOWN',
@@ -110,7 +149,11 @@ USING (
             'MIXDESIGN_COST_DAILY/',
             'MIXDESIGN_COST_DAILY',
             'COST_DATE',
-            'YYYY-MM-DD'
+            'YYYY-MM-DD',
+            'COST_DATE',
+            'YYYY-MM-DD',
+            'FULL',
+            '["PLANT_NO", "SAP_NO", "MIXDESIGN_NO", "COST_DATE"]'
         ),
         (
             'SAP',
@@ -119,7 +162,11 @@ USING (
             'SAP_CASH_CONTRACT/',
             'SAP_CASH_CONTRACT',
             'ETL_TIMESTAMP',
-            'YYYY-MM-DD HH24:MI:SS'
+            'YYYY-MM-DD HH24:MI:SS',
+            'ETL_TIMESTAMP',
+            'YYYY-MM-DD HH24:MI:SS',
+            'INCREMENTAL',
+            '["CONTRACT_NO", "MATERIAL", "VALID_FROM", "VALID_TO"]'
         ),
         (
             'SAP',
@@ -128,7 +175,11 @@ USING (
             'SAP_INV_COST/',
             'SAP_INV_COST',
             'COST_DATE',
-            'YYYY-MM-DD'
+            'YYYY-MM-DD',
+            'ETL_TIMESTAMP',
+            'YYYY-MM-DD HH24:MI:SS',
+            'INCREMENTAL',
+            '["COST_DOCUMENT_NO", "DELIVERY_NOTE_NO", "PLANT_NO", "SERVICE_TYPE", "COST_DATE"]'
         ),
         (
             'SAP',
@@ -137,7 +188,11 @@ USING (
             'SAP_INV_REV/',
             'SAP_INV_REV',
             'INVOICE_DATE',
-            'YYYY-MM-DD'
+            'YYYY-MM-DD',
+            'ETL_TIMESTAMP',
+            'YYYY-MM-DD HH24:MI:SS',
+            'INCREMENTAL',
+            '["INVOICE_NO", "DELIVERY_NOTE_NO", "MATERIAL"]'
         ),
         (
             'SALESFORCE',
@@ -146,7 +201,11 @@ USING (
             'SF_ACCOUNT/',
             'SF_ACCOUNT',
             'ETL_TIMESTAMP',
-            'YYYY-MM-DD HH24:MI:SS'
+            'YYYY-MM-DD HH24:MI:SS',
+            'LASTMODIFIEDDATE',
+            'YYYY-MM-DD HH24:MI:SS',
+            'INCREMENTAL',
+            '["ID"]'
         ),
         (
             'SALESFORCE',
@@ -155,7 +214,11 @@ USING (
             'SF_SUBSCRIPTION/',
             'SF_SUBSCRIPTION',
             'LASTMODIFIEDDATE',
-            'YYYY-MM-DD HH24:MI:SS'
+            'YYYY-MM-DD HH24:MI:SS',
+            'LASTMODIFIEDDATE',
+            'YYYY-MM-DD HH24:MI:SS',
+            'INCREMENTAL',
+            '["ID"]'
         )
 ) AS SOURCE
 ON TARGET.SOURCE_SYSTEM = SOURCE.SOURCE_SYSTEM
@@ -168,8 +231,19 @@ WHEN MATCHED THEN UPDATE SET
     TARGET.TARGET_TABLE = SOURCE.TARGET_TABLE,
     TARGET.DATE_COLUMN = SOURCE.DATE_COLUMN,
     TARGET.DATE_FORMAT = SOURCE.DATE_FORMAT,
-    TARGET.LOAD_TYPE = 'APPEND',
-    TARGET.IS_ACTIVE = TRUE,
+    TARGET.INCREMENTAL_COLUMN = COALESCE(
+        NULLIF(TRIM(TARGET.INCREMENTAL_COLUMN), ''),
+        SOURCE.INCREMENTAL_COLUMN
+    ),
+    TARGET.INCREMENTAL_FORMAT = COALESCE(
+        NULLIF(TRIM(TARGET.INCREMENTAL_FORMAT), ''),
+        SOURCE.INCREMENTAL_FORMAT
+    ),
+    TARGET.PRIMARY_KEY_COLUMNS = IFF(
+        COALESCE(ARRAY_SIZE(TARGET.PRIMARY_KEY_COLUMNS), 0) = 0,
+        SOURCE.PRIMARY_KEY_COLUMNS,
+        TARGET.PRIMARY_KEY_COLUMNS
+    ),
     TARGET.UPDATED_AT = CURRENT_TIMESTAMP()
 
 WHEN NOT MATCHED THEN INSERT (
@@ -181,9 +255,11 @@ WHEN NOT MATCHED THEN INSERT (
     TARGET_TABLE,
     IS_ACTIVE,
     LOAD_TYPE,
+    INCREMENTAL_COLUMN,
+    INCREMENTAL_FORMAT,
+    PRIMARY_KEY_COLUMNS,
     DATE_COLUMN,
     DATE_FORMAT,
-    PRIMARY_KEY_COLUMNS,
     ADDITIONAL_CONFIG
 )
 VALUES (
@@ -194,10 +270,12 @@ VALUES (
     'BRONZE',
     SOURCE.TARGET_TABLE,
     TRUE,
-    'APPEND',
+    SOURCE.LOAD_TYPE,
+    SOURCE.INCREMENTAL_COLUMN,
+    SOURCE.INCREMENTAL_FORMAT,
+    SOURCE.PRIMARY_KEY_COLUMNS,
     SOURCE.DATE_COLUMN,
     SOURCE.DATE_FORMAT,
-    NULL,
     NULL
 );
 
