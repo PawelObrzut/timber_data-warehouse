@@ -1,3 +1,8 @@
+-- EXECUTION ORDER: 01, after 00_setup.sql.
+-- Requires account-level privileges to create storage/notification
+-- integrations. Configure tenant, storage account, landing URL, and queue
+-- values before execution. The stage must be reachable before schema bootstrap.
+
 USE DATABASE WOODWORKS_DB;
 USE SCHEMA BRONZE;
 USE WAREHOUSE WOODWORKS_WH;
@@ -8,36 +13,58 @@ GRANT CREATE INTEGRATION ON ACCOUNT TO ROLE SYSADMIN;
 
 USE ROLE SYSADMIN;
 
+-- Azure configuration
+-- Create a queue in your Azure Storage Blob (!) and grat roles to the Queue (Storage Queue Data Contributor) and to the Storage (Storage Blob Data Reader)
+SET AZURE_TENANT_ID = '8ae3823f-af5c-4913-8d09-4f07aba6e535';
+
+SET AZURE_STORAGE_ACCOUNT = 'sttimber01';
+
+SET AZURE_LANDING_URL =
+    'azure://' || $AZURE_STORAGE_ACCOUNT || '.blob.core.windows.net/landing/';
+
+SET AZURE_QUEUE_NAME = 'timber-snowpipe-queue-dev';
+
+SET AZURE_QUEUE_URI =
+    'https://' || $AZURE_STORAGE_ACCOUNT ||
+    '.queue.core.windows.net/' || $AZURE_QUEUE_NAME;
+
+
 CREATE STORAGE INTEGRATION IF NOT EXISTS AZURE_BLOB_TIMBER
 	TYPE = EXTERNAL_STAGE
 	STORAGE_PROVIDER = 'AZURE'
-	AZURE_TENANT_ID = '128722ca-fda2-437d-9552-3437472f5f09'
+	AZURE_TENANT_ID = $AZURE_TENANT_ID
 	ENABLED = TRUE
 	STORAGE_ALLOWED_LOCATIONS = (
-		'azure://sttimber001.blob.core.windows.net/landing/'
+		$AZURE_LANDING_URL
 	);
+
+SHOW STORAGE INTEGRATIONS;
 
 DESC STORAGE INTEGRATION AZURE_BLOB_TIMBER;
 
 SELECT SYSTEM$VALIDATE_STORAGE_INTEGRATION(
   'AZURE_BLOB_TIMBER',
-	'azure://sttimber001.blob.core.windows.net/landing/',
+	$AZURE_LANDING_URL,
 	'validation_test.txt',
 	'list'
 );
 
 CREATE STAGE IF NOT EXISTS AZURE_TIMBER_STAGE
-    URL = 'azure://sttimber001.blob.core.windows.net/landing/'
+    URL = $AZURE_LANDING_URL
     STORAGE_INTEGRATION = AZURE_BLOB_TIMBER;
 
-CREATE OR REPLACE NOTIFICATION INTEGRATION TIMBER_AZURE_NOTIFICATION
+CREATE NOTIFICATION INTEGRATION IF NOT EXISTS TIMBER_AZURE_NOTIFICATION
     ENABLED = TRUE
     TYPE = QUEUE
     NOTIFICATION_PROVIDER = AZURE_STORAGE_QUEUE
-    AZURE_STORAGE_QUEUE_PRIMARY_URI = 'https://sttimber001.queue.core.windows.net/timber-snowpipe-queue-dev'
-    AZURE_TENANT_ID = '128722ca-fda2-437d-9552-3437472f5f09';
+    AZURE_STORAGE_QUEUE_PRIMARY_URI = $AZURE_QUEUE_URI
+    AZURE_TENANT_ID = $AZURE_TENANT_ID;
+
+SHOW NOTIFICATION INTEGRATIONS;
 
 DESC NOTIFICATION INTEGRATION TIMBER_AZURE_NOTIFICATION;
 
 GRANT USAGE ON INTEGRATION TIMBER_AZURE_NOTIFICATION
 TO ROLE SYSADMIN;
+
+DESC STAGE WOODWORKS_DB.BRONZE.AZURE_TIMBER_STAGE;
